@@ -5,7 +5,8 @@
 # Uso (desde la raíz del repo):  bash contracts/scripts/deploy-testnet.sh
 #
 # Crea (si no existen) cuatro identidades locales de testnet, fondeadas con Friendbot:
-#   yucu-admin     -> administrador de los contratos (despliega, inicializa y cambia el certificador).
+#   yucu-admin     -> administrador de los contratos (despliega, inicializa, cambia el certificador,
+#                     revoca certificaciones y puede actualizar el código con `upgrade`).
 #   yucu-certifier -> nodo certificador de lot_passport: registra y certifica lotes (ADR-003, D6).
 #                     Su llave secreta va al servidor como STELLAR_CERTIFIER_SECRET.
 #                     Ninguna de las dos firma por productores: ellos firman en su teléfono.
@@ -17,6 +18,9 @@
 # material didáctico para aprender Soroban; no se usa con dinero real.
 #
 # Resultado: contracts/deployments/testnet.json con los IDs de contrato (público, sí se versiona).
+#
+# Variable opcional:
+#   PAYMENT_TOKEN=<contrato del token>  token permitido para reventas (USDC de prueba en testnet).
 set -euo pipefail
 
 NETWORK=testnet
@@ -31,8 +35,11 @@ ensure_identity() {
   stellar keys address "$1"
 }
 
+# Los argumentos que van después de `--` son los del constructor (`__constructor`), así que el
+# contrato queda inicializado en la misma transacción del despliegue.
 deploy() {
-  stellar contract deploy --network "$NETWORK" --source yucu-admin --wasm "$WASM_DIR/$1.wasm" 2>/dev/null | tail -1
+  local wasm="$1"; shift
+  stellar contract deploy --network "$NETWORK" --source yucu-admin --wasm "$WASM_DIR/$wasm.wasm" -- "$@" 2>/dev/null | tail -1
 }
 
 invoke() {
@@ -51,18 +58,26 @@ echo "certifier=$CERTIFIER"
 echo "==> Compilando contratos (wasm32v1-none)"
 (cd "$ROOT/contracts" && cargo build --locked --release --target wasm32v1-none)
 
-echo "==> Desplegando"
+echo "==> Desplegando (lot_passport y perpetual_royalties se inicializan con el constructor)"
 REGISTRY=$(deploy yucu_attestation_registry)
-LOT=$(deploy lot_passport)
-ROYALTIES=$(deploy yucu_perpetual_royalties)
+LOT=$(deploy lot_passport --admin "$ADMIN" --certifier "$CERTIFIER")
+ROYALTIES=$(deploy yucu_perpetual_royalties --admin "$ADMIN" --communal_treasury "$TEQUIO")
 ESCROW=$(deploy yucu_fair_escrow)
 
-echo "==> Inicializando"
+echo "==> Inicializando los contratos didácticos (attestation_registry y fair_escrow aún usan initialize)"
 invoke "$REGISTRY"  initialize --admin "$ADMIN"
-invoke "$LOT"       initialize --admin "$ADMIN" --certifier "$CERTIFIER"
-invoke "$ROYALTIES" initialize --admin "$ADMIN" --communal_treasury "$TEQUIO"
 invoke "$ESCROW"    initialize --admin "$ADMIN" --attestation_registry "$REGISTRY" \
                                --micopay_authority "$MICOPAY" --communal_treasury "$TEQUIO"
+
+# Sin token permitido, `execute_secondary_sale` falla con TokenNotAllowed (no se acepta cualquier
+# token como pago). En testnet, PAYMENT_TOKEN es el contrato del USDC de prueba.
+if [[ -n "${PAYMENT_TOKEN:-}" ]]; then
+  echo "==> Permitiendo el token de pago en perpetual_royalties"
+  invoke "$ROYALTIES" set_allowed_token --caller "$ADMIN" --payment_token "$PAYMENT_TOKEN" --allowed true
+else
+  echo "AVISO: exporta PAYMENT_TOKEN=<contrato del token> y vuelve a correr, o llama a"
+  echo "       set_allowed_token antes de la primera reventa."
+fi
 
 mkdir -p "$(dirname "$OUT")"
 cat > "$OUT" <<EOF

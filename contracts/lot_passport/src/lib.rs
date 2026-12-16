@@ -1,14 +1,20 @@
 #![no_std]
 //! Pasaporte digital de lote.
 //!
-//! Cambios de la auditoría técnica (oct 2026):
-//! - No se guardan datos personales en la cadena: el productor se identifica por su dirección
-//!   (`producer: Address`), no por su nombre. El nombre vive fuera de la cadena, con consentimiento.
-//! - `location` debe ser la comunidad o región, nunca un domicilio.
-//! - Un lote nace SIN certificar. Solo el nodo certificador lo certifica con `certify_lot`,
-//!   anclando el hash del dictamen de laboratorio o inspección.
-//! - El nodo certificador (`certifier`) es una cuenta distinta del `admin` (ADR-003, D6). Su llave
-//!   vive en el servidor; si se filtra, el admin la cambia con `set_certifier` sin redesplegar.
+//! Datos mínimos (ADR-004, D5): en la cadena solo va lo que no identifica a una persona.
+//! - El productor es su dirección (`Address`), nunca su nombre. El nombre vive fuera de la cadena,
+//!   con consentimiento.
+//! - `location` es un municipio de una lista cerrada; nunca la comunidad exacta ni un domicilio.
+//! - `category`, `variety` y `volume_range` son códigos de listas cerradas definidas abajo. Un valor
+//!   fuera de la lista se rechaza, así ningún campo de texto libre puede guardar un nombre.
+//! - Ningún campo guarda montos.
+//!
+//! `code` (el folio) tiene formato fijo `PREFIJO-NÚMERO`: de 2 a 6 letras mayúsculas, un guion y de
+//! 1 a 6 cifras. Cualquier otra cosa se rechaza.
+//!
+//! Un lote nace SIN certificar. Solo el nodo certificador lo certifica con `certify_lot`, anclando el
+//! hash del dictamen de laboratorio o inspección. El `admin` puede revocar esa certificación y
+//! actualizar el código del contrato (`upgrade`); ver README.md.
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, Address, BytesN, Env,
     String, Symbol,
@@ -18,12 +24,123 @@ use soroban_sdk::{
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum Error {
-    NotInitialized = 1,
-    AlreadyInitialized = 2,
-    Unauthorized = 3,
-    LotNotFound = 4,
-    LotAlreadyExists = 5,
-    AlreadyCertified = 6,
+    Unauthorized = 1,
+    LotNotFound = 2,
+    LotAlreadyExists = 3,
+    AlreadyCertified = 4,
+    NotCertified = 5,
+    InvalidCode = 6,
+    InvalidLocation = 7,
+    InvalidCategory = 8,
+    InvalidVariety = 9,
+    InvalidVolumeRange = 10,
+}
+
+// ─────────────────────────── Listas cerradas ───────────────────────────
+// Los códigos son de Yucu, no claves oficiales del INEGI. Se documentan en README.md.
+
+/// Municipios permitidos en `location`: 1 Tlaxiaco, 2 San Juan Ñumí,
+/// 3 San Miguel el Grande, 4 Chalcatongo de Hidalgo, 5 Santiago Yosondúa.
+pub const LOCATION_TLAXIACO: u32 = 1;
+pub const LOCATION_SAN_JUAN_NUMI: u32 = 2;
+pub const LOCATION_SAN_MIGUEL_EL_GRANDE: u32 = 3;
+pub const LOCATION_CHALCATONGO: u32 = 4;
+pub const LOCATION_YOSONDUA: u32 = 5;
+
+/// Categorías permitidas: 1 café, 2 miel, 3 maíz, 4 jitomate, 5 sombrero de palma,
+/// 6 textil, 7 pulque, 8 barro.
+pub const CATEGORY_COFFEE: u32 = 1;
+pub const CATEGORY_HONEY: u32 = 2;
+pub const CATEGORY_CORN: u32 = 3;
+pub const CATEGORY_TOMATO: u32 = 4;
+pub const CATEGORY_PALM_HAT: u32 = 5;
+pub const CATEGORY_TEXTILE: u32 = 6;
+pub const CATEGORY_PULQUE: u32 = 7;
+pub const CATEGORY_CLAY: u32 = 8;
+
+/// Variedades permitidas: 0 sin especificar (queda vacía, no se inventa), 1 multifloral,
+/// 2 criollo, 3 telar de cintura, 4 bordado, 5 tejido de palma, 6 barro vidriado, 7 agave.
+pub const VARIETY_UNSPECIFIED: u32 = 0;
+pub const VARIETY_MULTIFLORAL: u32 = 1;
+pub const VARIETY_CRIOLLO: u32 = 2;
+pub const VARIETY_BACKSTRAP_LOOM: u32 = 3;
+pub const VARIETY_EMBROIDERY: u32 = 4;
+pub const VARIETY_PALM_WEAVE: u32 = 5;
+pub const VARIETY_GLAZED_CLAY: u32 = 6;
+pub const VARIETY_AGAVE: u32 = 7;
+
+/// Rangos de volumen, en un solo lugar: 1 menos de 10 kg o piezas, 2 de 10 a 50,
+/// 3 de 50 a 100, 4 más de 100. No se guardan kilos exactos.
+pub const VOLUME_UNDER_10: u32 = 1;
+pub const VOLUME_10_TO_50: u32 = 2;
+pub const VOLUME_50_TO_100: u32 = 3;
+pub const VOLUME_OVER_100: u32 = 4;
+
+fn is_valid_location(code: u32) -> bool {
+    matches!(
+        code,
+        LOCATION_TLAXIACO
+            | LOCATION_SAN_JUAN_NUMI
+            | LOCATION_SAN_MIGUEL_EL_GRANDE
+            | LOCATION_CHALCATONGO
+            | LOCATION_YOSONDUA
+    )
+}
+
+fn is_valid_category(code: u32) -> bool {
+    matches!(
+        code,
+        CATEGORY_COFFEE
+            | CATEGORY_HONEY
+            | CATEGORY_CORN
+            | CATEGORY_TOMATO
+            | CATEGORY_PALM_HAT
+            | CATEGORY_TEXTILE
+            | CATEGORY_PULQUE
+            | CATEGORY_CLAY
+    )
+}
+
+fn is_valid_variety(code: u32) -> bool {
+    matches!(
+        code,
+        VARIETY_UNSPECIFIED
+            | VARIETY_MULTIFLORAL
+            | VARIETY_CRIOLLO
+            | VARIETY_BACKSTRAP_LOOM
+            | VARIETY_EMBROIDERY
+            | VARIETY_PALM_WEAVE
+            | VARIETY_GLAZED_CLAY
+            | VARIETY_AGAVE
+    )
+}
+
+fn is_valid_volume_range(code: u32) -> bool {
+    matches!(
+        code,
+        VOLUME_UNDER_10 | VOLUME_10_TO_50 | VOLUME_50_TO_100 | VOLUME_OVER_100
+    )
+}
+
+/// Folio `PREFIJO-NÚMERO`: prefijo de 2 a 6 letras A-Z, guion y de 1 a 6 cifras.
+fn is_valid_code(code: &String) -> bool {
+    const MAX_LEN: usize = 13; // 6 letras + guion + 6 cifras
+    let len = code.len() as usize;
+    if !(4..=MAX_LEN).contains(&len) {
+        return false;
+    }
+    let mut bytes = [0u8; MAX_LEN];
+    code.copy_into_slice(&mut bytes[..len]);
+
+    let Some(dash) = bytes[..len].iter().position(|b| *b == b'-') else {
+        return false;
+    };
+    let prefix = &bytes[..dash];
+    let number = &bytes[dash + 1..len];
+    (2..=6).contains(&prefix.len())
+        && prefix.iter().all(|b| b.is_ascii_uppercase())
+        && (1..=6).contains(&number.len())
+        && number.iter().all(|b| b.is_ascii_digit())
 }
 
 #[contracttype]
@@ -31,11 +148,11 @@ pub enum Error {
 pub struct LotPassport {
     pub code: String,
     pub producer: Address,
-    pub location: String, // comunidad o región, nunca un domicilio
-    pub category: String, // p. ej. "Miel de abeja", "Textil en telar"
-    pub variety: String,
-    pub volume_units: u64,                 // kilogramos o piezas
-    pub photo_hash: BytesN<32>,            // SHA-256 de la foto (la foto vive fuera de la cadena)
+    pub location: u32, // municipio de la lista cerrada, nunca la comunidad exacta
+    pub category: u32, // código de la lista cerrada de categorías
+    pub variety: u32,  // código de la lista cerrada de variedades
+    pub volume_range: u32, // código de rango de volumen, nunca kilos exactos
+    pub photo_hash: BytesN<32>, // SHA-256 de la foto (la foto vive fuera de la cadena)
     pub lab_cert_hash: Option<BytesN<32>>, // SHA-256 del dictamen; None hasta certificar
     pub certification_score: u32,
     pub registered_at: u64,
@@ -52,6 +169,7 @@ pub enum DataKey {
 
 const LOT_TAG: Symbol = symbol_short!("LOT_REG");
 const CERT_TAG: Symbol = symbol_short!("LOT_CERT");
+const REVOKE_TAG: Symbol = symbol_short!("LOT_REVOK");
 const CERTIFIER_TAG: Symbol = symbol_short!("CERTIFIER");
 const TTL_THRESHOLD: u32 = 100_000;
 const TTL_EXTEND_TO: u32 = 500_000;
@@ -60,14 +178,14 @@ fn admin(env: &Env) -> Result<Address, Error> {
     env.storage()
         .instance()
         .get(&DataKey::Admin)
-        .ok_or(Error::NotInitialized)
+        .ok_or(Error::Unauthorized)
 }
 
 fn certifier(env: &Env) -> Result<Address, Error> {
     env.storage()
         .instance()
         .get(&DataKey::Certifier)
-        .ok_or(Error::NotInitialized)
+        .ok_or(Error::Unauthorized)
 }
 
 fn save(env: &Env, key: &DataKey, lot: &LotPassport) {
@@ -85,13 +203,9 @@ pub struct LotPassportContract;
 
 #[contractimpl]
 impl LotPassportContract {
-    /// Inicializa con el admin (administra el contrato) y el nodo certificador (registra y certifica
-    /// lotes; p. ej. la institución o la cooperativa).
-    pub fn initialize(env: Env, admin: Address, certifier: Address) -> Result<(), Error> {
-        if env.storage().instance().has(&DataKey::Admin) {
-            return Err(Error::AlreadyInitialized);
-        }
-        admin.require_auth();
+    /// El despliegue y la inicialización son un solo paso: no queda ningún momento en que
+    /// alguien más pueda llamar a `initialize` primero.
+    pub fn __constructor(env: Env, admin: Address, certifier: Address) {
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage()
             .instance()
@@ -99,7 +213,6 @@ impl LotPassportContract {
         env.storage()
             .instance()
             .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
-        Ok(())
     }
 
     /// Cambia el nodo certificador (p. ej. si su llave se filtró). Solo el admin.
@@ -123,16 +236,18 @@ impl LotPassportContract {
         certifier(&env)
     }
 
-    /// Registra un lote. Firman el nodo certificador y el propio productor.
+    /// Registra un lote. Firman el nodo certificador y el propio productor: la firma del productor
+    /// es su consentimiento y la prueba de su autoría.
+    #[allow(clippy::too_many_arguments)]
     pub fn register_lot(
         env: Env,
         caller: Address,
         code: String,
         producer: Address,
-        location: String,
-        category: String,
-        variety: String,
-        volume_units: u64,
+        location: u32,
+        category: u32,
+        variety: u32,
+        volume_range: u32,
         photo_hash: BytesN<32>,
     ) -> Result<(), Error> {
         caller.require_auth();
@@ -140,6 +255,22 @@ impl LotPassportContract {
             return Err(Error::Unauthorized);
         }
         producer.require_auth();
+
+        if !is_valid_code(&code) {
+            return Err(Error::InvalidCode);
+        }
+        if !is_valid_location(location) {
+            return Err(Error::InvalidLocation);
+        }
+        if !is_valid_category(category) {
+            return Err(Error::InvalidCategory);
+        }
+        if !is_valid_variety(variety) {
+            return Err(Error::InvalidVariety);
+        }
+        if !is_valid_volume_range(volume_range) {
+            return Err(Error::InvalidVolumeRange);
+        }
 
         let key = DataKey::Lot(code.clone());
         if env.storage().persistent().has(&key) {
@@ -153,7 +284,7 @@ impl LotPassportContract {
             location,
             category,
             variety,
-            volume_units,
+            volume_range,
             photo_hash,
             lab_cert_hash: None,
             certification_score: 0,
@@ -197,6 +328,62 @@ impl LotPassportContract {
         save(&env, &key, &lot);
 
         env.events().publish((CERT_TAG, code), certification_score);
+        Ok(())
+    }
+
+    /// Deja un lote sin certificar. Sirve si se filtra la llave del certificador o si el dictamen
+    /// se anula. Pueden llamarla el certificador o el admin.
+    pub fn revoke_certification(env: Env, caller: Address, code: String) -> Result<(), Error> {
+        caller.require_auth();
+        if caller != admin(&env)? && caller != certifier(&env)? {
+            return Err(Error::Unauthorized);
+        }
+
+        let key = DataKey::Lot(code.clone());
+        let mut lot: LotPassport = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::LotNotFound)?;
+        if !lot.certified {
+            return Err(Error::NotCertified);
+        }
+
+        lot.lab_cert_hash = None;
+        lot.certification_score = 0;
+        lot.certified = false;
+        lot.certified_at = 0;
+        save(&env, &key, &lot);
+
+        env.events()
+            .publish((REVOKE_TAG, code), env.ledger().timestamp());
+        Ok(())
+    }
+
+    /// Alarga la vida de un lote para que su QR siga verificándose. No cambia ningún dato, así que
+    /// cualquiera puede pagar la extensión (por ejemplo, el servidor o un estudiante).
+    pub fn extend_lot_ttl(env: Env, code: String) -> Result<(), Error> {
+        let key = DataKey::Lot(code);
+        if !env.storage().persistent().has(&key) {
+            return Err(Error::LotNotFound);
+        }
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+        Ok(())
+    }
+
+    /// Cambia el código del contrato. Solo el admin: en testnet basta una cuenta; antes de mainnet
+    /// debe ser una cuenta multifirma (ver README.md).
+    pub fn upgrade(env: Env, caller: Address, new_wasm_hash: BytesN<32>) -> Result<(), Error> {
+        caller.require_auth();
+        if caller != admin(&env)? {
+            return Err(Error::Unauthorized);
+        }
+        env.deployer().update_current_contract_wasm(new_wasm_hash);
         Ok(())
     }
 
