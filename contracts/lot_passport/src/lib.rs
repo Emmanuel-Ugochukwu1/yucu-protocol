@@ -4,7 +4,8 @@
 //! Datos mínimos (ADR-004, D5): en la cadena solo va lo que no identifica a una persona.
 //! - El productor es su dirección (`Address`), nunca su nombre. El nombre vive fuera de la cadena,
 //!   con consentimiento.
-//! - `location` es un municipio de una lista cerrada; nunca la comunidad exacta ni un domicilio.
+//! - `location` es la clave geoestadística de un municipio del INEGI, de una lista cerrada en el
+//!   contrato; nunca la comunidad exacta ni un domicilio.
 //! - `category`, `variety` y `volume_range` son códigos de listas cerradas definidas abajo. Un valor
 //!   fuera de la lista se rechaza, así ningún campo de texto libre puede guardar un nombre.
 //! - Ningún campo guarda montos.
@@ -37,15 +38,17 @@ pub enum Error {
 }
 
 // ─────────────────────────── Listas cerradas ───────────────────────────
-// Los códigos son de Yucu, no claves oficiales del INEGI. Se documentan en README.md.
+// `location` usa las claves geoestadísticas oficiales del INEGI: 5 cifras, 2 de la entidad
+// federativa y 3 del municipio (Oaxaca es 20). No hay una numeración propia de Yucu que mantener
+// aparte. Fuente: Catálogo Único de Claves Geoestadísticas del INEGI
+// (https://www.inegi.org.mx/servicios/catalogounico.html). Nombres y claves: README.md.
 
-/// Municipios permitidos en `location`: 1 Tlaxiaco, 2 San Juan Ñumí,
-/// 3 San Miguel el Grande, 4 Chalcatongo de Hidalgo, 5 Santiago Yosondúa.
-pub const LOCATION_TLAXIACO: u32 = 1;
-pub const LOCATION_SAN_JUAN_NUMI: u32 = 2;
-pub const LOCATION_SAN_MIGUEL_EL_GRANDE: u32 = 3;
-pub const LOCATION_CHALCATONGO: u32 = 4;
-pub const LOCATION_YOSONDUA: u32 = 5;
+/// Municipios permitidos en `location`, con su clave del INEGI.
+pub const LOCATION_CHALCATONGO: u32 = 20_026; // Chalcatongo de Hidalgo
+pub const LOCATION_SAN_JUAN_NUMI: u32 = 20_210; // San Juan Ñumí
+pub const LOCATION_SAN_MIGUEL_EL_GRANDE: u32 = 20_269; // San Miguel el Grande
+pub const LOCATION_TLAXIACO: u32 = 20_397; // Heroica Ciudad de Tlaxiaco
+pub const LOCATION_YOSONDUA: u32 = 20_500; // Santiago Yosondúa
 
 /// Categorías permitidas: 1 café, 2 miel, 3 maíz, 4 jitomate, 5 sombrero de palma,
 /// 6 textil, 7 pulque, 8 barro.

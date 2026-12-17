@@ -483,3 +483,198 @@ fn la_pieza_no_guarda_titulo_ni_texto_libre() {
         item.created_at,
     );
 }
+
+#[test]
+fn el_traspaso_con_consentimiento_funciona_si_la_artesana_es_la_duena_actual() {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let id = env.register(PerpetualRoyaltiesContract, (admin, treasury));
+    let c = PerpetualRoyaltiesContractClient::new(&env, &id);
+
+    let artisan = Address::generate(&env);
+    let community = Address::generate(&env);
+    let item_id = BytesN::from_array(&env, &[5u8; 32]);
+    env.mock_all_auths();
+    c.register_heritage_item(
+        &item_id,
+        &artisan,
+        &community,
+        &BytesN::from_array(&env, &[6u8; 32]),
+    );
+
+    // Un token de verdad para comprobar que el traspaso no mueve saldos.
+    let token = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+    let tk = TokenClient::new(&env, &token);
+    StellarAssetClient::new(&env, &token).mint(&artisan, &5_000);
+
+    // Regalo o trueque: la dueña actual ES la artesana original. El contrato le pide una sola firma
+    // y esa firma cubre los dos papeles (dueña y artesana).
+    let nuevo_dueno = Address::generate(&env);
+    let recibo = BytesN::from_array(&env, &[7u8; 32]);
+    let invocacion = MockAuthInvoke {
+        contract: &id,
+        fn_name: "transfer_with_artisan_consent",
+        args: (item_id.clone(), nuevo_dueno.clone(), Some(recibo.clone())).into_val(&env),
+        sub_invokes: &[],
+    };
+    // Una sola entrada de la artesana cubre sus dos papeles (dueña y artesana); la otra es del
+    // nuevo dueño. No se usa `mock_all_auths`: si faltara alguna firma, el traspaso fallaría.
+    env.mock_auths(&[
+        MockAuth {
+            address: &artisan,
+            invoke: &invocacion,
+        },
+        MockAuth {
+            address: &nuevo_dueno,
+            invoke: &invocacion,
+        },
+    ]);
+
+    c.transfer_with_artisan_consent(&item_id, &nuevo_dueno, &Some(recibo.clone()));
+
+    // Las firmas del traspaso son exactamente dos: la artesana (que cubre los dos papeles) y el
+    // nuevo dueño. Se leen antes de la siguiente llamada, porque cada invocación reinicia el registro.
+    let firmantes: std::vec::Vec<Address> = env.auths().iter().map(|(a, _)| a.clone()).collect();
+    assert_eq!(
+        firmantes.len(),
+        2,
+        "una firma de la artesana cubre sus dos papeles"
+    );
+    assert!(firmantes.contains(&artisan));
+    assert!(firmantes.contains(&nuevo_dueno));
+
+    // El evento es el del traspaso con consentimiento y lleva el hash del comprobante.
+    let eventos = env.events().all();
+    let (_, topics, data) = eventos.last().expect("el traspaso publica un evento");
+    let esperado: soroban_sdk::Vec<soroban_sdk::Val> =
+        (symbol_short!("consent"), symbol_short!("transfer")).into_val(&env);
+    assert_eq!(topics, esperado);
+    let datos: (BytesN<32>, Address, Address, Option<BytesN<32>>) = data.into_val(&env);
+    assert_eq!(datos.0, item_id);
+    assert_eq!(datos.1, artisan);
+    assert_eq!(datos.2, nuevo_dueno);
+    assert_eq!(datos.3, Some(recibo));
+
+    let item = c.get_item(&item_id);
+    assert_eq!(item.current_owner, nuevo_dueno);
+    assert_eq!(item.original_artisan, artisan);
+
+    // No se movió dinero: la artesana conserva sus 5 000 y el nuevo dueño no recibe tokens.
+    assert_eq!(tk.balance(&artisan), 5_000);
+    assert_eq!(tk.balance(&nuevo_dueno), 0);
+}
+
+#[test]
+fn el_reparto_redondea_hacia_abajo_y_suma_el_precio_completo() {
+    let s = setup();
+    let buyer = Address::generate(&s.env);
+    StellarAssetClient::new(&s.env, &s.token).mint(&buyer, &9_999);
+
+    // 9 999 * 10 % = 999.9 -> 999 (la división trunca); 9 999 * 2 % = 199.98 -> 199;
+    // el resto, 8 801, va al vendedor.
+    s.client
+        .execute_secondary_sale(&s.item_id, &buyer, &s.token, &9_999);
+
+    let tk = TokenClient::new(&s.env, &s.token);
+    assert_eq!(tk.balance(&s.artisan), 999 + 8_801);
+    assert_eq!(tk.balance(&s.treasury), 199);
+    assert_eq!(tk.balance(&buyer), 0);
+    // Nada se pierde ni se inventa: las tres partes suman exactamente el precio.
+    assert_eq!(999 + 199 + 8_801, 9_999);
+}
+
+#[test]
+fn un_precio_enorme_devuelve_amount_too_large_y_no_cobra() {
+    let s = setup();
+    let buyer = Address::generate(&s.env);
+    StellarAssetClient::new(&s.env, &s.token).mint(&buyer, &100);
+
+    // `i128::MAX * 1 000` no cabe en `i128`: en vez de un monto equivocado, error.
+    let res = s
+        .client
+        .try_execute_secondary_sale(&s.item_id, &buyer, &s.token, &i128::MAX);
+    assert_eq!(res, Err(Ok(RoyaltyError::AmountTooLarge)));
+    assert_eq!(s.client.get_item(&s.item_id).current_owner, s.artisan);
+    assert_eq!(TokenClient::new(&s.env, &s.token).balance(&buyer), 100);
+
+    // Un precio enorme pero que sí cabe en `i128` no desborda: falla por saldo, no por tamaño.
+    let grande = i128::MAX / ARTISAN_ROYALTY_BPS;
+    let res = s
+        .client
+        .try_execute_secondary_sale(&s.item_id, &buyer, &s.token, &grande);
+    assert_eq!(res, Err(Ok(RoyaltyError::InsufficientFunds)));
+}
+
+#[test]
+fn la_autoventa_falla_con_unauthorized_y_no_pide_firmas() {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let id = env.register(PerpetualRoyaltiesContract, (admin.clone(), treasury));
+    let c = PerpetualRoyaltiesContractClient::new(&env, &id);
+
+    let artisan = Address::generate(&env);
+    let community = Address::generate(&env);
+    let item_id = BytesN::from_array(&env, &[5u8; 32]);
+    let token = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+    env.mock_all_auths();
+    c.register_heritage_item(
+        &item_id,
+        &artisan,
+        &community,
+        &BytesN::from_array(&env, &[6u8; 32]),
+    );
+    c.set_allowed_token(&admin, &token, &true);
+
+    // Sin ninguna firma disponible: el contrato rechaza la autoventa antes de pedir autorización.
+    // Si pidiera dos veces la firma de la misma cuenta, el host devolvería un error de autorización
+    // en lugar de `Unauthorized`.
+    env.mock_auths(&[]);
+    let res = c.try_execute_secondary_sale(&item_id, &artisan, &token, &10_000);
+    assert_eq!(res, Err(Ok(RoyaltyError::Unauthorized)));
+}
+
+#[test]
+fn el_traspaso_no_olvida_la_firma_de_la_artesana_duena() {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let id = env.register(PerpetualRoyaltiesContract, (admin, treasury));
+    let c = PerpetualRoyaltiesContractClient::new(&env, &id);
+
+    let artisan = Address::generate(&env);
+    let community = Address::generate(&env);
+    let item_id = BytesN::from_array(&env, &[5u8; 32]);
+    env.mock_all_auths();
+    c.register_heritage_item(
+        &item_id,
+        &artisan,
+        &community,
+        &BytesN::from_array(&env, &[6u8; 32]),
+    );
+
+    // Mismo caso (la artesana es la dueña), pero solo firma el nuevo dueño: falta la firma de la
+    // artesana, así que el traspaso no puede pasar. Comprueba que el contrato no se salta su firma
+    // al juntar los dos papeles en una sola dirección.
+    let nuevo_dueno = Address::generate(&env);
+    let recibo = BytesN::from_array(&env, &[7u8; 32]);
+    let invocacion = MockAuthInvoke {
+        contract: &id,
+        fn_name: "transfer_with_artisan_consent",
+        args: (item_id.clone(), nuevo_dueno.clone(), Some(recibo.clone())).into_val(&env),
+        sub_invokes: &[],
+    };
+    env.mock_auths(&[MockAuth {
+        address: &nuevo_dueno,
+        invoke: &invocacion,
+    }]);
+
+    let res = c.try_transfer_with_artisan_consent(&item_id, &nuevo_dueno, &Some(recibo));
+    assert!(res.is_err(), "sin la firma de la artesana no hay traspaso");
+    assert_eq!(c.get_item(&item_id).current_owner, artisan);
+}

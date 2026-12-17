@@ -10,7 +10,7 @@ exacta viven fuera de la cadena, con consentimiento ([ADR-004](../../docs/adr/AD
 |---|---|---|
 | `code` | `String` | Folio con formato fijo `PREFIJO-NÚMERO` |
 | `producer` | `Address` | Dirección del productor o la artesana (nunca un nombre) |
-| `location` | `u32` | Código de municipio de la lista cerrada |
+| `location` | `u32` | Clave de municipio del INEGI, de la lista cerrada |
 | `category` | `u32` | Código de categoría de la lista cerrada |
 | `variety` | `u32` | Código de variedad de la lista cerrada |
 | `volume_range` | `u32` | Código de rango de volumen (nunca kilos exactos) |
@@ -22,16 +22,25 @@ Ningún campo guarda montos ni texto libre.
 
 ### Listas cerradas
 
-Los códigos son de Yucu, **no** son claves oficiales del INEGI. Un valor fuera de la lista se rechaza
-(`InvalidLocation`, `InvalidCategory`, `InvalidVariety`, `InvalidVolumeRange`).
+Un valor fuera de la lista se rechaza (`InvalidLocation`, `InvalidCategory`, `InvalidVariety`,
+`InvalidVolumeRange`).
 
-| `location` | Municipio |
+`location` usa la **clave geoestadística oficial del INEGI**: 5 cifras, 2 de la entidad federativa y
+3 del municipio (Oaxaca es `20`). Yucu no lleva una numeración propia que mantener aparte: la clave
+que se guarda es la misma que publica el INEGI.
+
+| `location` (clave INEGI) | Municipio |
 |---|---|
-| 1 | Tlaxiaco |
-| 2 | San Juan Ñumí |
-| 3 | San Miguel el Grande |
-| 4 | Chalcatongo de Hidalgo |
-| 5 | Santiago Yosondúa |
+| `20026` | Chalcatongo de Hidalgo |
+| `20210` | San Juan Ñumí |
+| `20269` | San Miguel el Grande |
+| `20397` | Heroica Ciudad de Tlaxiaco |
+| `20500` | Santiago Yosondúa |
+
+Fuente: **INEGI, Catálogo Único de Claves Geoestadísticas**,
+<https://www.inegi.org.mx/servicios/catalogounico.html>. Las claves de arriba se consultaron en el
+servicio oficial <https://gaia.inegi.org.mx/wscatgeo/v2/mgem/20> (municipios de Oaxaca) el 16 de
+diciembre de 2026. Para agregar un municipio se copia su clave de esa fuente; no se inventan claves.
 
 | `category` | Categoría |
 |---|---|
@@ -109,8 +118,10 @@ cargo test --locked
 ```
 
 Las pruebas cubren, entre otras cosas: registro sin la firma del productor (autorización selectiva,
-sin `mock_all_auths`), categoría y municipio fuera de la lista, folios inválidos, extensión del TTL,
-revocación de la certificación y `upgrade` solo para el admin.
+sin `mock_all_auths`), claves de municipio que no están en la lista (incluida una clave válida del
+INEGI de otro municipio y la numeración vieja de Yucu), una prueba que fija las claves oficiales para
+que nadie las cambie sin volver a la fuente, folios inválidos, extensión del TTL, revocación de la
+certificación y `upgrade` solo para el admin.
 
 ## Límites
 

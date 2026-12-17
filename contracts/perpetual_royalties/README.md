@@ -49,6 +49,14 @@ Los porcentajes (`ARTISAN_ROYALTY_BPS = 1_000`, `TEQUIO_COMMUNAL_BPS = 200`) deb
   es solo la huella de un comprobante: nunca nombres, montos ni texto libre. **No lleva Tequio**: un
   pago en efectivo a la comunidad no se puede comprobar en la cadena, así que no se simula. Es una
   pregunta abierta para la asamblea, no para el equipo.
+- **Una firma por cuenta.** Si la artesana es también la dueña actual (regalo o trueque), o si la pieza
+  vuelve a sus manos, el contrato no le pide la firma dos veces: Soroban rechaza dos `require_auth`
+  sobre la misma dirección en una misma llamada, así que una sola firma cubre los dos papeles.
+- **Aritmética comprobada.** La regalía y el Tequio se calculan con `checked_mul` y `checked_div`. Si un
+  precio es tan grande que `precio * puntos base` no cabe en `i128`, la reventa falla con
+  `AmountTooLarge` en vez de cobrar un monto equivocado. La división trunca hacia abajo (mismo
+  redondeo de siempre) y un precio donde la regalía quedaría en 0 se rechaza con
+  `InvalidResalePrice`.
 
 ## Eventos e historial de dueños
 
@@ -83,8 +91,9 @@ cargo test --locked
 
 Las pruebas cubren: registro con las dos firmas, reparto 10 %/2 %, evento de reventa con vendedor,
 comprador y regalía, token fuera de la lista, comprador sin saldo, receptor que no puede recibir (sin
-mover saldos ni cambiar de dueño), traspaso con consentimiento (con y sin la firma de la artesana) y
-`upgrade` solo para el admin.
+mover saldos ni cambiar de dueño), traspaso con consentimiento (con y sin la firma de la artesana,
+también cuando la artesana es la dueña actual y su única firma cubre los dos papeles), redondeo del
+reparto, precio que desborda `i128`, autoventa y `upgrade` solo para el admin.
 
 ## Límites
 

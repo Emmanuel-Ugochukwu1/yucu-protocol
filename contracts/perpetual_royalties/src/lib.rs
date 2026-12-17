@@ -30,6 +30,8 @@ pub enum RoyaltyError {
     RecipientCannotReceive = 6,
     InsufficientFunds = 7,
     NotInitialized = 8,
+    /// El precio es tan grande que la regalía o el Tequio no caben en `i128`.
+    AmountTooLarge = 9,
 }
 
 #[contracttype]
@@ -57,6 +59,19 @@ pub const TEQUIO_COMMUNAL_BPS: i128 = 200; // 2.00 % fondo comunitario (Tequio)
 const TOTAL_BPS: i128 = 10_000;
 const TTL_THRESHOLD: u32 = 100_000;
 const TTL_EXTEND_TO: u32 = 500_000;
+
+/// Parte de `amount` en puntos base (`amount * bps / 10 000`).
+///
+/// Usa aritmética comprobada: si `amount * bps` no cabe en `i128`, devuelve `AmountTooLarge` en vez
+/// de un monto equivocado (en Rust, multiplicar con `*` y desbordar entra en pánico en debug y da
+/// la vuelta en release). La división trunca hacia cero, igual que antes, así que el redondeo no
+/// cambia; quien llama rechaza los precios donde la parte quedaría en 0.
+fn bps_of(amount: i128, bps: i128) -> Result<i128, RoyaltyError> {
+    amount
+        .checked_mul(bps)
+        .and_then(|scaled| scaled.checked_div(TOTAL_BPS))
+        .ok_or(RoyaltyError::AmountTooLarge)
+}
 
 fn save_item(env: &Env, key: &DataKey, item: &CulturalHeritageItem) {
     env.storage().persistent().set(key, item);
@@ -129,7 +144,10 @@ impl PerpetualRoyaltiesContract {
         provenance_attestation_uid: BytesN<32>,
     ) -> Result<(), RoyaltyError> {
         artisan.require_auth();
-        community_seal.require_auth();
+        // Si el sello comunitario es la misma cuenta de la artesana, una firma cubre los dos papeles.
+        if community_seal != artisan {
+            community_seal.require_auth();
+        }
 
         let item_key = DataKey::Item(item_id.clone());
         if env.storage().persistent().has(&item_key) {
@@ -159,8 +177,6 @@ impl PerpetualRoyaltiesContract {
         payment_token: Address,
         sale_price: i128,
     ) -> Result<(), RoyaltyError> {
-        buyer.require_auth();
-
         let item_key = DataKey::Item(item_id.clone());
         let mut item: CulturalHeritageItem = env
             .storage()
@@ -168,12 +184,15 @@ impl PerpetualRoyaltiesContract {
             .get(&item_key)
             .ok_or(RoyaltyError::ItemNotFound)?;
 
-        // El dueño actual debe aceptar la venta y el precio.
-        item.current_owner.require_auth();
-
+        // Una autoventa no vale y se rechaza antes de pedir firmas: Soroban no acepta dos
+        // `require_auth` sobre la misma dirección en la misma llamada, y aquí no hace falta ninguna.
         if buyer == item.current_owner {
             return Err(RoyaltyError::Unauthorized);
         }
+
+        // Firman el comprador y el dueño actual (que acepta la venta y el precio).
+        buyer.require_auth();
+        item.current_owner.require_auth();
 
         let allowed_key = DataKey::AllowedToken(payment_token.clone());
         if !env.storage().persistent().has(&allowed_key) {
@@ -183,12 +202,21 @@ impl PerpetualRoyaltiesContract {
             .persistent()
             .extend_ttl(&allowed_key, TTL_THRESHOLD, TTL_EXTEND_TO);
 
-        let artisan_royalty = (sale_price * ARTISAN_ROYALTY_BPS) / TOTAL_BPS;
-        let tequio_amount = (sale_price * TEQUIO_COMMUNAL_BPS) / TOTAL_BPS;
-        if sale_price <= 0 || artisan_royalty <= 0 || tequio_amount <= 0 {
+        if sale_price <= 0 {
             return Err(RoyaltyError::InvalidResalePrice);
         }
-        let seller_proceeds = sale_price - artisan_royalty - tequio_amount;
+
+        let artisan_royalty = bps_of(sale_price, ARTISAN_ROYALTY_BPS)?;
+        let tequio_amount = bps_of(sale_price, TEQUIO_COMMUNAL_BPS)?;
+        // Un precio demasiado bajo redondearía la regalía o el Tequio a 0: no se acepta, porque la
+        // artesana cobraría 0 sin que nadie lo note.
+        if artisan_royalty <= 0 || tequio_amount <= 0 {
+            return Err(RoyaltyError::InvalidResalePrice);
+        }
+        let seller_proceeds = sale_price
+            .checked_sub(artisan_royalty)
+            .and_then(|rest| rest.checked_sub(tequio_amount))
+            .ok_or(RoyaltyError::AmountTooLarge)?;
 
         let communal_treasury: Address = env
             .storage()
@@ -201,8 +229,12 @@ impl PerpetualRoyaltiesContract {
             return Err(RoyaltyError::InsufficientFunds);
         }
 
-        // Si la artesana o la comunidad no pueden recibir el token, la reventa entera falla y la red
-        // revierte todo: la regalía nunca se desvía a otra cuenta.
+        // Si un cobro falla, se devuelve `Err` y la invocación termina en error. Soroban aplica la
+        // transacción completa o nada: al fallar, se deshacen los `transfer` que ya se ejecutaron
+        // (por ejemplo, el de la regalía a la artesana) y el cambio de dueño. Por eso no hace falta
+        // "compensar" a mano ni queda dinero a medias: la regalía nunca se desvía a otra cuenta. Lo
+        // comprueba `la_reventa_falla_si_la_comunidad_no_puede_recibir`: ningún saldo cambia cuando
+        // el segundo cobro falla.
         let seller = item.current_owner.clone();
         if token_client
             .try_transfer(&buyer, &item.original_artisan, &artisan_royalty)
@@ -236,6 +268,9 @@ impl PerpetualRoyaltiesContract {
     /// Traspasa la pieza sin mover tokens: firman el dueño actual, el nuevo dueño y la artesana
     /// original. Sirve cuando la regalía se pagó en efectivo o cuando la artesana acepta un cambio
     /// de manos sin regalía (trueque o regalo). No lleva Tequio.
+    ///
+    /// Si la artesana es también la dueña actual, su firma cubre los dos papeles (dueña y artesana):
+    /// el contrato le pide autorización una sola vez.
     pub fn transfer_with_artisan_consent(
         env: Env,
         item_id: BytesN<32>,
@@ -249,12 +284,19 @@ impl PerpetualRoyaltiesContract {
             .get(&item_key)
             .ok_or(RoyaltyError::ItemNotFound)?;
 
-        item.current_owner.require_auth();
-        new_owner.require_auth();
-        item.original_artisan.require_auth();
-
         if new_owner == item.current_owner {
             return Err(RoyaltyError::Unauthorized);
+        }
+
+        // Una firma por dirección: Soroban rechaza dos `require_auth` sobre la misma cuenta en la
+        // misma llamada. Pasa cuando la artesana es también la dueña actual (regalo o trueque) o
+        // cuando la pieza vuelve a sus manos: una sola firma cubre los dos papeles.
+        item.current_owner.require_auth();
+        if new_owner != item.original_artisan {
+            new_owner.require_auth();
+        }
+        if item.original_artisan != item.current_owner {
+            item.original_artisan.require_auth();
         }
 
         let previous_owner = item.current_owner.clone();

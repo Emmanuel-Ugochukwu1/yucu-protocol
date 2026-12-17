@@ -297,19 +297,50 @@ fn el_folio_con_minusculas_espacios_o_largo_de_mas_se_rechaza() {
 }
 
 #[test]
+fn las_claves_de_municipio_son_las_del_inegi() {
+    // Claves del Catálogo Único de Claves Geoestadísticas del INEGI (Oaxaca es la entidad 20).
+    // Si alguien cambia una constante, esta prueba falla: hay que volver a verificar la fuente.
+    assert_eq!(LOCATION_CHALCATONGO, 20_026);
+    assert_eq!(LOCATION_SAN_JUAN_NUMI, 20_210);
+    assert_eq!(LOCATION_SAN_MIGUEL_EL_GRANDE, 20_269);
+    assert_eq!(LOCATION_TLAXIACO, 20_397);
+    assert_eq!(LOCATION_YOSONDUA, 20_500);
+}
+
+#[test]
 fn el_municipio_fuera_de_la_lista_se_rechaza() {
     let (env, c, _admin, certifier, producer) = setup();
-    let res = c.try_register_lot(
-        &certifier,
-        &String::from_str(&env, "MIEL-010"),
-        &producer,
-        &99,
-        &CATEGORY_HONEY,
-        &VARIETY_MULTIFLORAL,
-        &VOLUME_10_TO_50,
-        &BytesN::from_array(&env, &[1u8; 32]),
+    for location in [
+        0,      // sin municipio
+        99,     // numeración vieja de Yucu, ya no vale
+        20_001, // clave válida del INEGI (Abejones), pero fuera de la lista de Yucu
+        20_398, // clave válida del INEGI (Ayoquezco de Aldama), también fuera de la lista
+        20_999, // no existe: Oaxaca llega al municipio 570
+        21_397, // Tlaxiaco con otra entidad federativa
+    ] {
+        let res = c.try_register_lot(
+            &certifier,
+            &String::from_str(&env, "MIEL-010"),
+            &producer,
+            &location,
+            &CATEGORY_HONEY,
+            &VARIETY_MULTIFLORAL,
+            &VOLUME_10_TO_50,
+            &BytesN::from_array(&env, &[1u8; 32]),
+        );
+        assert_eq!(
+            res,
+            Err(Ok(Error::InvalidLocation)),
+            "clave aceptada: {location}"
+        );
+    }
+
+    // La misma llamada con una clave de la lista sí se acepta.
+    registrar(&env, &c, &certifier, &producer, "MIEL-010");
+    assert_eq!(
+        c.get_lot(&String::from_str(&env, "MIEL-010")).location,
+        LOCATION_SAN_JUAN_NUMI
     );
-    assert_eq!(res, Err(Ok(Error::InvalidLocation)));
 }
 
 #[test]
